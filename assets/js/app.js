@@ -322,6 +322,11 @@
     if (kind === 'saving') {
       el.stSave.textContent = 'Saving…';
       el.stSave.className = 'saving';
+    } else if (kind === 'unsaved') {
+      /* Autosave is off, or the write failed: say so rather than claiming
+         everything is saved. */
+      el.stSave.textContent = 'Not saved';
+      el.stSave.className = 'saving';
     } else {
       el.stSave.textContent = 'All changes saved';
       el.stSave.className = 'saved';
@@ -403,13 +408,15 @@
     var doc = Store.get(id);
     if (!doc) return;
 
-    if (state.dirtyIds[id]) {
-      var ok = window.confirm(
-        '“' + doc.name + '” has unsaved changes.\n\n' +
-        'Close it anyway? (Your work stays in browser storage.)'
-      );
-      if (!ok) return;
-    }
+    /* Closing removes the document from browser storage, so the dialog must
+       say that and it must always be asked. */
+    var dirty = !!state.dirtyIds[id];
+    var ok = window.confirm(
+      '“' + doc.name + '” will be removed from browser storage.\n\n' +
+      (dirty ? 'It has changes that are not saved anywhere else. ' : '') +
+      'This cannot be undone. Continue?'
+    );
+    if (!ok) return;
     delete state.dirtyIds[id];
     Store.close(id);
   }
@@ -623,7 +630,9 @@
 
     if (Store.setContent(doc.id, el.editor.value)) markDirty(doc.id);
 
-    setSaveState('saving');
+    /* With autosave off the document is only written on blur, on a document
+       switch and on unload; say "Not saved" instead of pretending to save. */
+    setSaveState(Store.autoSave === false ? 'unsaved' : 'saving');
     scheduleRender();
     renderFileListDebounced();
     updateCaret();
@@ -873,6 +882,10 @@
 
   function wireEditor() {
     el.editor.addEventListener('input', onEditorInput);
+    el.editor.addEventListener('blur', function () {
+      /* Manual mode: leaving the editor is an explicit save point. */
+      if (Store.autoSave === false) Store.flush();
+    });
     el.editor.addEventListener('scroll', function () {
       el.gutter.scrollTop = el.editor.scrollTop;
       syncEditorToPreview();
@@ -1068,12 +1081,18 @@
   function init() {
     Store.init();
 
+    /* One toast per failure streak, not one per keystroke. */
+    var warnedStorage = false;
+
     Store.on('change', function (payload) {
       if (!payload) return;
       switch (payload.reason) {
         case 'activate':
         case 'create':
         case 'close':
+          /* With autosave off, switching documents must not strand the edits
+             that are still in memory. */
+          if (Store.autoSave === false) Store.flush();
           loadActiveDoc();
           break;
         case 'rename':
@@ -1086,12 +1105,38 @@
           break;
         case 'note-add':
         case 'note-remove':
+          /* The rail and the counter are rendered by renderNotes(); without
+             it a deleted note stayed on screen until the next doc switch. */
+          renderNotes();
+          if (payload.reason === 'note-remove') render();
           updateStatus();
           break;
       }
     });
 
-    Store.on('save', function (p) { setSaveState(p.ok ? 'saved' : 'saving'); });
+    Store.on('save', function (p) {
+      if (p && p.ok) { warnedStorage = false; setSaveState('saved'); return; }
+      setSaveState('unsaved');
+      if (!warnedStorage) {
+        warnedStorage = true;
+        toast('Browser storage is full or unavailable — changes are not being saved. ' +
+          'Export this document to keep it.', 'err');
+      }
+    });
+
+    /* Another tab wrote to localStorage. Adopt its state instead of letting
+       the next autosave silently overwrite it. */
+    window.addEventListener('storage', function (e) {
+      if (!e || (e.key !== Store.DOCS_KEY && e.key !== Store.SETTINGS_KEY)) return;
+      if (Object.keys(state.dirtyIds).length) {
+        toast('Another tab changed your documents. Reload this tab to see those changes.', 'err');
+        return;
+      }
+      if (Store.reload()) {
+        applySettings();
+        loadActiveDoc();
+      }
+    });
 
     /* Follow the OS colour scheme when the theme setting is "system". */
     if (window.matchMedia) {

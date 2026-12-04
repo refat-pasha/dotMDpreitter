@@ -10,6 +10,11 @@
     amber: 'Amber', emerald: 'Green', rose: 'Red', cyan: 'Blue', violet: 'Violet'
   };
 
+  /* #preview survives re-renders, so a click listener added on every render
+     would accumulate for the life of the session. Remember which elements
+     already have the delegate. */
+  var wiredRoots = typeof WeakSet === 'function' ? new WeakSet() : null;
+
   var Notes = {
     /** Currently highlighted note id (preview + rail stay in sync). */
     activeId: null,
@@ -97,10 +102,15 @@
       });
       ordered.forEach(function (note) { Notes.highlight(root, note); });
 
-      root.addEventListener('click', function (e) {
-        var mark = e.target.closest && e.target.closest('mark.anchor');
-        if (mark && mark.dataset.noteId) Notes.focus(mark.dataset.noteId, { scroll: true });
-      });
+      var alreadyWired = wiredRoots ? wiredRoots.has(root) : !!root.__notesWired;
+      if (!alreadyWired) {
+        if (wiredRoots) wiredRoots.add(root);
+        else root.__notesWired = true;
+        root.addEventListener('click', function (e) {
+          var mark = e.target.closest && e.target.closest('mark.anchor');
+          if (mark && mark.dataset.noteId) Notes.focus(mark.dataset.noteId, { scroll: true });
+        });
+      }
     },
 
 

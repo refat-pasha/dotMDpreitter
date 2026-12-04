@@ -327,6 +327,53 @@ ok('falls back to the welcome document',
   Store.docs.length === 1 && Store.docs[0].name === 'welcome.md');
 eq('falls back to default settings', Store.settings.accent, 'indigo');
 
+/* ============================================ persistence safety */
+
+section('Store: autosave switch, failed writes and cross-tab reload');
+
+/* Autosave off: typing must not rewrite storage. */
+Store.setSetting('autoSave', false);
+SANDBOX_STORE.removeItem('dotmdpritter.docs.v1');
+const autosaveId = Store.active.id;
+Store.setContent(autosaveId, 'typed with autosave off');
+eq('autosave off leaves the docs array unwritten',
+  SANDBOX_STORE.getItem('dotmdpritter.docs.v1'), null);
+Store.flush();
+ok('flush writes the pending edit',
+  String(SANDBOX_STORE.getItem('dotmdpritter.docs.v1')).includes('typed with autosave off'));
+
+Store.setSetting('autoSave', true);
+Store.setContent(autosaveId, 'typed with autosave on');
+ok('autosave on schedules a write', Store._saveTimer !== null);
+Store.flush();
+
+/* A failing write must be reported, not just logged. */
+let saveReport = null;
+let storageEvents = 0;
+Store.on('save', function (p) { saveReport = p; });
+Store.on('storage-error', function () { storageEvents++; });
+
+const realSetItem = SANDBOX_STORE.setItem;
+SANDBOX_STORE.setItem = function () { throw new Error('QuotaExceededError'); };
+Store.persist(true);
+SANDBOX_STORE.setItem = realSetItem;
+
+ok('a failed write is reported as ok:false', !!saveReport && saveReport.ok === false);
+eq('a failed write raises one storage-error event', storageEvents, 1);
+ok('the failure message is exposed for the UI',
+  typeof Store.storageError === 'string' && Store.storageError.length > 0);
+
+/* Another tab appends a document; reload must adopt it, not clobber it. */
+const mirrored = JSON.parse(String(SANDBOX_STORE.getItem('dotmdpritter.docs.v1')));
+mirrored.push({
+  id: 'xfromtab2', name: 'from-tab-2.md', content: '# other tab', notes: [],
+  createdAt: Date.now(), updatedAt: Date.now(), lastSavedAt: 0
+});
+SANDBOX_STORE.setItem('dotmdpritter.docs.v1', JSON.stringify(mirrored));
+ok('reload adopts a document written by another tab',
+  Store.reload() && Store.get('xfromtab2') !== null);
+ok('reload keeps the active document when it still exists', !!Store.get(Store.activeId));
+
 /* ============================================================ exports */
 
 section('Exporters: filenames and standalone documents');
