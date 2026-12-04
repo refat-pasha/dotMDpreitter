@@ -10,6 +10,8 @@
     global.marked.setOptions({ gfm: true, breaks: false, pedantic: false });
   }
 
+  /* Deliberately no active/embedded content: a note is data, not a page that
+     may frame the app, autoplay media or cover the UI with inline CSS. */
   var ALLOWED_TAGS = [
     'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'strong', 'em', 'del',
     'ins', 'mark', 'sub', 'sup', 'blockquote', 'ul', 'ol', 'li', 'a', 'img',
@@ -17,7 +19,7 @@
     'caption', 'colgroup', 'col', 'span', 'div', 'input', 'label', 'section',
     'figure', 'figcaption', 'details', 'summary', 'abbr', 'dl', 'dt', 'dd',
     'small', 'u', 's', 'hgroup', 'ruby', 'rt', 'rp', 'bdi', 'bdo', 'wbr',
-    'cite', 'time', 'video', 'audio', 'source', 'iframe'
+    'cite', 'time'
   ];
 
   var PURIFY_CONFIG = {
@@ -25,12 +27,12 @@
     ALLOWED_ATTR: [
       'href', 'title', 'src', 'alt', 'width', 'height', 'align', 'class', 'id',
       'type', 'checked', 'disabled', 'start', 'colspan', 'rowspan', 'target',
-      'rel', 'lang', 'dir', 'open', 'controls', 'allow', 'loading', 'style'
+      'rel', 'lang', 'dir', 'open', 'loading'
     ],
     ALLOW_DATA_ATTR: false,
     ADD_ATTR: ['target', 'rel'],
-    FORBID_TAGS: ['style', 'form', 'button', 'script', 'object', 'embed', 'base', 'link', 'meta'],
-    FORBID_ATTR: ['srcset', 'formaction', 'ping']
+    FORBID_TAGS: ['style', 'form', 'button', 'script', 'object', 'embed', 'base', 'link', 'meta', 'iframe'],
+    FORBID_ATTR: ['srcset', 'formaction', 'ping', 'style']
   };
 
   function escapeHtml(str) {
@@ -167,6 +169,8 @@
   var MD = {
     escapeHtml: escapeHtml,
     findTaskLine: findTaskLine,
+    /* Exposed so the sanitizer policy can be asserted without a DOM. */
+    purifyConfig: PURIFY_CONFIG,
 
     /**
      * Set the checked state of one task item in a Markdown source.
@@ -211,7 +215,10 @@
       if (global.DOMPurify) {
         html = global.DOMPurify.sanitize(html, PURIFY_CONFIG);
       } else {
-        console.warn('[markdown] DOMPurify unavailable \u2014 skipping sanitisation');
+        /* Fail closed: without a sanitizer, unsanitised markup must never
+           reach innerHTML. Show the source as text instead. */
+        console.error('[markdown] DOMPurify unavailable \u2014 rendering as plain text');
+        return '<pre class="md-error">' + escapeHtml(String(src)) + '</pre>';
       }
       return html;
     },

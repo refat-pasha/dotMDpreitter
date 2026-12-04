@@ -46,6 +46,10 @@ const sandbox = {
 sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
 sandbox.navigator = { clipboard: null, userAgent: 'node' };
+/* The browser provides DOMPurify before markdown.js runs (it is a vendored
+   script tag); this sandbox needs the same order. The identity sanitizer lets
+   the rendering assertions below inspect marked's output unmodified. */
+sandbox.DOMPurify = { sanitize: (html) => html };
 sandbox.localStorage = (() => {
   const m = new Map();
   return {
@@ -566,6 +570,30 @@ ok('emphasis still unwraps',
   MD.toPlainText('a *word* and _another_').indexOf('word') !== -1);
 eq('character count is counted in code points',
   MD.stats('one \uD83D\uDE42 two').chars, 9);
+
+/* ================================================ sanitizer policy (M14/M13) */
+
+section('Sanitizer policy and fail-closed behaviour');
+
+const cfg = MD.purifyConfig;
+ok('iframe is not an allowed tag', cfg.ALLOWED_TAGS.indexOf('iframe') === -1);
+ok('embedded media tags are not allowed',
+  cfg.ALLOWED_TAGS.indexOf('video') === -1 &&
+  cfg.ALLOWED_TAGS.indexOf('audio') === -1 &&
+  cfg.ALLOWED_TAGS.indexOf('source') === -1);
+ok('the inline style attribute is not allowed', cfg.ALLOWED_ATTR.indexOf('style') === -1);
+ok('style is explicitly forbidden as a tag', cfg.FORBID_TAGS.indexOf('style') !== -1);
+ok('event-handler markup cannot be added through ADD_ATTR',
+  cfg.ADD_ATTR.indexOf('onerror') === -1 && cfg.ADD_ATTR.indexOf('onload') === -1);
+
+/* Without DOMPurify the renderer must not hand raw HTML to innerHTML. */
+const savedPurify = sandbox.DOMPurify;
+delete sandbox.DOMPurify;
+const unsanitised = MD.render('<img src=x onerror=alert(1)>');
+ok('a missing sanitizer fails closed', !/<img/i.test(unsanitised), unsanitised);
+ok('the source is shown as escaped text instead',
+  unsanitised.indexOf('&lt;img') !== -1, unsanitised);
+sandbox.DOMPurify = savedPurify;
 
 /* ================================================================ end */
 
