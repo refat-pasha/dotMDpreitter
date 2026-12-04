@@ -159,6 +159,11 @@ const Cloud = sandbox.Cloud;
     eq('settings round-trip', loaded.accent, 'cyan');
     ok('unknown keys stripped server-side', !('bogus' in loaded));
 
+    /* A partial update must not wipe the rest: the UI sends one changed key. */
+    const merged = await Cloud.syncSettings({ fontSize: 19 });
+    eq('a partial sync keeps the other keys', merged.accent, 'cyan');
+    eq('a partial sync applies the changed key', merged.fontSize, 19);
+
     section('Sign out and back in');
     await Cloud.logout();
     eq('signed out', Cloud.isSignedIn(), false);
@@ -312,6 +317,10 @@ const Cloud = sandbox.Cloud;
       missingApp.length === 0, 'missing: ' + missingApp.join(', '));
 
     section('Regression: the bugs that made "save" silently do nothing');
+
+    ok('a settings change is pushed to the signed-in account',
+      /pushSettingsSoon/.test(appSrc) && /pushSettingsToServer/.test(appSrc),
+      'settings were pulled from the account but never written back to it');
 
     ok('app.js either receives `global` or never uses it',
       /\(function \(global\)/.test(appSrc) || !/\bglobal\./.test(appSrc),

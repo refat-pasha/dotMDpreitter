@@ -450,6 +450,11 @@
       return call.then(function (user) {
         f.password.value = '';
         toast('Welcome, ' + (user.name || user.email) + '!', 'ok');
+        /* The account may already carry preferences; adopt them now that a
+           session finally exists (boot only pulls when one was live). */
+        if (global.App && typeof global.App.pullSettingsFromServer === 'function') {
+          global.App.pullSettingsFromServer();
+        }
         return user;
       }).catch(function (e) {
         err.textContent = e.message || 'Something went wrong.';

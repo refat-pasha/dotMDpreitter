@@ -642,6 +642,14 @@
   var renderFileListDebounced = debounce(renderFileList, 800);
   var debouncedCaret = debounce(renderGutter, 200);
 
+  /* Persist the preference set to the signed-in account. pushSettingsToServer
+     is defined on the App object below; the timer only fires long after init,
+     so the reference is always resolved by then. */
+  var pushSettingsSoon = debounce(function () {
+    if (!global.App || typeof global.App.pushSettingsToServer !== 'function') return;
+    global.App.pushSettingsToServer();
+  }, 900);
+
   /* Ticking a checkbox in the preview rewrites the "- [ ]" / "- [x]" marker
      in the source, so the tick is part of the document: it survives a
      re-render, gets autosaved locally and is written to the cloud. */
@@ -1102,6 +1110,9 @@
         case 'setting':
         case 'settings':
           applySettings();
+          /* Mirror the change to the account, debounced: dragging the font
+             slider must not fire a PUT per pixel. */
+          pushSettingsSoon();
           break;
         case 'note-add':
         case 'note-remove':
