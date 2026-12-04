@@ -100,6 +100,8 @@
 
       chip.addEventListener('click', function (e) {
         e.stopPropagation();
+        /* No account yet (local mode): the chip is the way back to sign in. */
+        if (!Cloud().currentUser()) { AuthUI.showGate(); return; }
         if (menu.hidden) open(); else close();
       });
 
@@ -145,7 +147,16 @@
       Cloud().on('user', this.onUser.bind(this));
       Cloud().on('change', this.renderTree.bind(this));
 
-      return Cloud().restoreSession().then(this.onUser.bind(this));
+      return Cloud().restoreSession().then(function (user) {
+        AuthUI.onUser(user);
+        /* No server at all: this is a local editor before it is a cloud one.
+           Do not block the workspace behind a sign-in card that cannot
+           succeed; the account button can bring the card back. */
+        if (!user && Cloud().isOffline()) {
+          AuthUI.toggleGate(false);
+          toast('Server unreachable \u2014 working locally. Use the account button to sign in when it is back.', 'err');
+        }
+      });
     },
 
     wirePasswordModal: function () {
@@ -188,6 +199,12 @@
       }
     },
 
+    /** Bring the sign-in card back (the account button does this when local). */
+    showGate: function () {
+      this.toggleGate(true);
+      this.showMode('login');
+    },
+
     wireGate: function () {
       var gate = $('authGate');
       if (!gate) return;
@@ -200,6 +217,12 @@
       gate.addEventListener('click', function (e) {
         var link = e.target.closest('.auth-link');
         if (!link) return;
+        if (link.id === 'authOffline') {
+          AuthUI.toggleGate(false);
+          toast('Working locally \u2014 documents stay in this browser. ' +
+            'Use the account button to sign in.', 'info');
+          return;
+        }
         if (link.id === 'authForgot') return AuthUI.showMode('forgot');
         var back = link.dataset.back;
         if (back) AuthUI.showMode(back);
@@ -449,7 +472,8 @@
       } else {
         label = 'Guest';
         mail = 'Not signed in';
-        $('userChip').hidden = true;
+        /* Keep the chip visible in local mode: clicking it opens the gate. */
+        $('userChip').hidden = false;
       }
 
       $('userName').textContent = label;

@@ -74,12 +74,13 @@ const BASE_CSP = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",   // theme swatches use inline style attributes
-  "img-src 'self' data: blob:",         // html2pdf rasterises to blob URLs
+  "img-src 'self' data: blob: https:",  // html2pdf rasterises to blob URLs; notes may link images
   "font-src 'self' data:",
   "connect-src 'self'",
   "form-action 'none'",
   "base-uri 'none'",
   "object-src 'none'",
+  "frame-src 'none'",                   // the renderer never embeds a frame
   "frame-ancestors 'none'"
 ].join('; ');
 

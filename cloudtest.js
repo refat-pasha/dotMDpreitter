@@ -256,6 +256,22 @@ const Cloud = sandbox.Cloud;
     const daveReset = await Cloud.forgotPassword('nobody@example.com');
     eq('an unknown address gets the same message', daveReset.message, asked.message);
     ok('and no link at all', !daveReset.devLink, JSON.stringify(daveReset));
+
+    /* ------------------------------------------- offline detection (M16)
+       A dead server is a transport failure, not "signed out": the editor is
+       local-first and must not be trapped behind a sign-in card. */
+    section('Offline detection');
+
+    const liveFetch = sandbox.fetch;
+    sandbox.fetch = () => Promise.reject(new TypeError('Failed to fetch'));
+    const offlineUser = await Cloud.restoreSession();
+    ok('a transport failure yields no user', offlineUser === null);
+    eq('a transport failure is reported as offline', Cloud.isOffline(), true);
+
+    sandbox.fetch = liveFetch;
+    await Cloud.restoreSession();
+    eq('a successful probe clears the offline flag', Cloud.isOffline(), false);
+
   /* ============================================ static wiring checks
 
        These catch the nastiest class of bug in a browser app: the UI calls

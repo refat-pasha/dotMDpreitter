@@ -61,6 +61,7 @@ ok(/default-src 'self'/.test(desktop.BASE_CSP), 'CSP has default-src self');
 ok(/connect-src 'self'/.test(desktop.BASE_CSP), 'CSP locks connect-src to self');
 ok(/object-src 'none'/.test(desktop.BASE_CSP), 'CSP disables plugins');
 ok(/base-uri 'none'/.test(desktop.BASE_CSP), 'CSP disables base hijacking');
+ok(/frame-src 'none'/.test(desktop.BASE_CSP), 'CSP forbids embedding frames');
 
 /* sendMenuTo: forwards the action, tolerates dead windows. */
 {
