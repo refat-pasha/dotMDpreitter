@@ -194,7 +194,7 @@ class UserStorage {
     try {
       st = await fsp.stat(abs);
     } catch (err) {
-      if (err.code === 'ENOENT') {
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
         throw new StorageError('File not found.', 404, 'NOT_FOUND');
       }
       throw new StorageError('Could not read that file.', 500, 'IO_ERROR');
@@ -228,6 +228,11 @@ class UserStorage {
       }
     } catch (err) {
       if (err instanceof StorageError) throw err;
+      /* ENOTDIR: a parent segment is a regular file (Linux reports this where
+         Windows reports ENOENT). That is a conflict, not an internal error. */
+      if (err.code === 'ENOTDIR') {
+        throw new StorageError('A file is already using part of that path.', 409, 'CONFLICT');
+      }
       if (err.code !== 'ENOENT') throw err;
     }
     try {
@@ -332,7 +337,7 @@ class UserStorage {
     try {
       return await fsp.stat(abs);
     } catch (err) {
-      if (err.code === 'ENOENT') return null;
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
       throw new StorageError('Could not stat that item.', 500, 'IO_ERROR');
     }
   }
