@@ -46,12 +46,28 @@ class JsonStore {
     return this.data;
   }
 
-  /** Write immediately, atomically. */
+  /** Write immediately and durably: fsync the data, then the rename. */
   flushSync() {
     ensureDir(path.dirname(this.file));
     const tmp = this.file + '.' + process.pid + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), 'utf8');
+
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      fs.writeFileSync(fd, JSON.stringify(this.data, null, 2), 'utf8');
+      /* Without this a power cut can leave a truncated file that load()
+         would then treat as "no accounts yet" rather than refusing to start. */
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, this.file);
+
+    /* Persist the directory entry too. Not every platform allows fsync on a
+       directory (Windows does not), so a failure here is not fatal. */
+    try {
+      const dirFd = fs.openSync(path.dirname(this.file), 'r');
+      try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+    } catch (_) { /* best effort */ }
   }
 
   /**

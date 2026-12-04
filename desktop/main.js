@@ -20,7 +20,7 @@ const path = require('path');
 const fs = require('fs');
 
 const APP_NAME = 'dotMDpritter';
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 const APP_ROOT = path.join(__dirname, '..');
 
 /* ----------------------------------------------------------- pure helpers */

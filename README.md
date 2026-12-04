@@ -24,7 +24,7 @@
   <img alt="No build step" src="https://img.shields.io/badge/build-none-3ddc84?style=flat-square">
   <img alt="No npm dependencies" src="https://img.shields.io/badge/npm_dependencies-0-3ddc84?style=flat-square">
   <img alt="Node" src="https://img.shields.io/badge/node-%3E%3D16-5fa04e?style=flat-square">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-435%20assertions%20passing-5fa04e?style=flat-square">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-501%20assertions%20passing-5fa04e?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-c2a0ff?style=flat-square">
 </p>
 
@@ -42,7 +42,7 @@ whole thing is one folder you can copy, `node server.js`, and use.
 |---|---|
 | **Runtime** | Node.js ≥ 16. No `npm install` required. |
 | **Dependencies** | Zero. The five libraries in `vendor/` are vendored. |
-| **Tests** | 435 assertions, all passing. |
+| **Tests** | 501 assertions, all passing. |
 | **Data** | Plain `.md` files in a folder you own and can back up. |
 
 ---
@@ -138,6 +138,11 @@ Open the URL, click **Create account**, and you are in. Drop a `.md` file on the
 app with **Open**, or press <kbd>Ctrl</kbd>+<kbd>N</kbd> for a blank document.
 Use the **Cloud** tab in the sidebar to browse folders, open files, and save
 your work.
+
+An account is only needed for the cloud folder tree. **Continue without an
+account** keeps every document in this browser, with no server round-trip —
+that also happens automatically when the server cannot be reached, so a
+static or `file://` copy of the app still edits Markdown.
 
 <details>
 <summary>Configuration</summary>

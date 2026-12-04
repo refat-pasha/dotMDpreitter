@@ -50,12 +50,12 @@ app was verified in a real browser (Chromium) against the local dev server.
 
 ### Verified
 
-- **103** API assertions over real HTTP against a live server
+- **180** API assertions over real HTTP against a live server
   (`apitest.js`): registration, validation, login, logout, session cookies,
   password hashing on disk, password change, per-user settings, folder and
   file CRUD, seven path-traversal attacks, account isolation, auth guards on
   every protected route, and the static allow-list.
-- **42** assertions driving the *real* `assets/js/cloud.js` client module
+- **66** assertions driving the *real* `assets/js/cloud.js` client module
   against a live server (`cloudtest.js`): the client/server contract, typed
   errors, path encoding, session round-trips, and a second account seeing an
   empty tree.
@@ -153,7 +153,7 @@ app was verified in a real browser (Chromium) against the local dev server.
 
 ```bash
 node server.js          # http://localhost:4173
-npm test                # all three suites, 324 assertions
+npm test                # all four suites, 501 assertions
 ```
 
 Opening `index.html` directly via `file://` still works for the editor, but

@@ -11,6 +11,36 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
+/* ------------------------------------------------------------------------
+   .env support (zero dependency).
+
+   README tells operators to "copy .env.example to .env", so actually read it.
+   Real environment variables always win, which keeps systemd/Docker/CI in
+   control and means a stray .env can never override a deployment's settings.
+   ---------------------------------------------------------------------- */
+function loadEnvFile(file) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (_) {
+    return;                       // no .env: nothing to do
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+    if (!m || line.trim().startsWith('#')) continue;
+    const key = m[1];
+    if (Object.prototype.hasOwnProperty.call(process.env, key)) continue;
+    let value = m[2];
+    if (value.length > 1 &&
+      ((value[0] === '"' && value[value.length - 1] === '"') ||
+       (value[0] === "'" && value[value.length - 1] === "'"))) {
+      value = value.slice(1, -1);
+    }
+    process.env[key] = value;
+  }
+}
+loadEnvFile(path.join(__dirname, '.env'));
+
 const { Database, ensureDir } = require('./server/db');
 const { Api } = require('./server/api');
 const { SESSION_TTL_MS } = require('./server/auth');
