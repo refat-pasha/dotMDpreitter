@@ -274,7 +274,9 @@ class UserStorage {
     try {
       source = await fsp.stat(fromAbs);
     } catch (err) {
-      if (err.code === 'ENOENT') throw new StorageError('Not found.', 404, 'NOT_FOUND');
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
+        throw new StorageError('Not found.', 404, 'NOT_FOUND');
+      }
       throw new StorageError('Could not rename that item.', 500, 'IO_ERROR');
     }
 
@@ -319,7 +321,7 @@ class UserStorage {
     try {
       await fsp.access(abs);
     } catch (err) {
-      if (err.code === 'ENOENT') {
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
         throw new StorageError('Not found.', 404, 'NOT_FOUND');
       }
       throw new StorageError('Could not remove that item.', 500, 'IO_ERROR');
