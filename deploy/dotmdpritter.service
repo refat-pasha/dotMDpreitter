@@ -12,7 +12,7 @@
 # =========================================================================
 [Unit]
 Description=dotMDpritter Markdown editor
-Documentation=https://github.com/yourname/dotmdpritter
+Documentation=https://github.com/refat-pasha/dotMDpreitter
 After=network-online.target
 Wants=network-online.target
 
@@ -28,6 +28,9 @@ Environment=PORT=4173
 Environment=DOTMD_DATA=/var/lib/dotmdpritter
 # Set to 1 because nginx terminates TLS in front of this service.
 Environment=DOTMD_SECURE=1
+# nginx connects from 127.0.0.1: trust its X-Forwarded-* headers so rate
+# limits key on the real client and reset links use the public host.
+Environment=DOTMD_TRUST_PROXY=1
 
 ExecStart=/usr/bin/node server.js
 

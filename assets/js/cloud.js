@@ -56,6 +56,7 @@
   var state = {
     user: null,
     ready: false,
+    offline: false,      // last session probe could not reach the server
     path: '',            // folder currently listed
     listing: null,
     syncing: null,
@@ -132,8 +133,15 @@
   /** Ask the server who we are (if anyone). Safe to call on a dead server. */
   function restoreSession() {
     return api('GET', '/auth/session')
-      .then(function (r) { setUser(r.user); return r.user; })
-      .catch(function () { setUser(null); return null; });
+      .then(function (r) { state.offline = false; setUser(r.user); return r.user; })
+      .catch(function (err) {
+        /* A transport failure is not "signed out": the editor is local-first,
+           so remember why there is no user instead of trapping the caller
+           behind a sign-in card that cannot possibly succeed. */
+        state.offline = !!(err && err.code === 'NETWORK');
+        setUser(null);
+        return null;
+      });
   }
 
   function syncSettings(settings) {
@@ -260,6 +268,7 @@
     forgotPassword: forgotPassword,
     resetPassword: resetPassword,
     restoreSession: restoreSession,
+    isOffline: function () { return !!state.offline; },
     syncSettings: syncSettings,
     loadSettings: loadSettings,
     list: list,

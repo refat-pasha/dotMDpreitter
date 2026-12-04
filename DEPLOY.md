@@ -41,6 +41,11 @@ with a **writable disk that survives restarts**, because that disk holds:
 | `DOTMD_DATA` | `./data` | **Must** point at a persistent volume. Get this wrong and every deploy deletes every user's files. |
 | `PORT` | `4173` | Injected automatically by most PaaS platforms. |
 | `DOTMD_SECURE` | `0` | Set to `1` behind HTTPS. **Optional** — the app also reads `X-Forwarded-Proto`, so TLS-terminating proxies are detected automatically. Verified both ways. |
+| `DOTMD_TRUST_PROXY` | `0` | Set to `1` **only** when nginx/Caddy/Traefik sits in front. It makes the app believe `X-Forwarded-For`/`X-Forwarded-Host`; without it those headers are ignored, so rate limits key on the proxy address and reset links cannot be pointed elsewhere. |
+| `DOTMD_LOCAL_LINKS` | `0` | Set to `1` only for a single-user instance with no SMTP, so "Forgot your password?" returns the link to a browser on the same machine. **Never** enable this on a proxied deployment: every remote caller looks like `127.0.0.1`. |
+
+Settings can be given as environment variables or in a `.env` file next to
+`server.js` (the server reads it; real environment variables win).
 
 There are **no secrets to configure.** No API keys, no database URL, no
 `SESSION_SECRET` — sessions are random tokens stored server-side, so there is
@@ -203,7 +208,13 @@ sudo certbot --nginx -d your-domain.com
 `deploy/nginx.conf` already sends `X-Forwarded-Proto`, rate-limits
 `/api/auth/*` to 10 requests/minute per IP, and refuses to cache the API. The
 systemd unit is hardened (`ProtectSystem=strict`, only `/var/lib/dotmdpritter`
-writable) and handles `SIGTERM` so data is flushed on stop.
+writable) and handles `SIGTERM` so data is flushed on stop. It also sets
+`DOTMD_TRUST_PROXY=1`, which is what lets the app see real client addresses
+and build correct reset links behind the proxy.
+
+HTTP/2 is deliberately left off in `deploy/nginx.conf`: `http2 on;` needs nginx
+1.25.1+ and the distro packages (Ubuntu 22.04 → 1.18, 24.04 → 1.24) reject it.
+Add it yourself only if `nginx -v` reports 1.25.1 or newer.
 
 Logs: `journalctl -u dotmdpritter -f`
 
@@ -215,8 +226,8 @@ Logs: `journalctl -u dotmdpritter -f`
 every file. Back it up on a schedule:
 
 ```bash
-node backup.js                              # → backups/dotmd-<stamp>.tar.gz
-node backup.js --restore backups/dotmd-<stamp>.tar.gz
+node backup.js                               # → backups/dotmd-<stamp>.tar.gz
+node backup.js --restore backups/dotmd-<stamp>.tar.gz --yes
 ```
 
 Backup archives the *contents* of the data directory, and restore **moves the
@@ -224,12 +235,18 @@ current directory aside** rather than extracting over it. That matters: `tar`
 overwrites but never deletes, so an in-place restore would silently leave files
 created after the snapshot behind and would not actually roll back. The
 previous directory is kept as `data.replaced-<stamp>/` until you delete it, and
-a failed extraction is rolled back automatically. Both behaviours are tested.
+a failed extraction is rolled back automatically.
 
-Cron (daily at 03:17 — off the hour on purpose):
+Restore is deliberately explicit: it refuses without `--yes`, it refuses an
+archive that does not contain `users.json` at its root (or that carries paths
+outside the data directory), and it refuses while the data files look freshly
+written — stop the service first, or pass `--force` once you have.
+
+Cron (daily at 03:17 — off the hour on purpose). Cron does **not** inherit the
+systemd unit's environment, so pass the data directory explicitly:
 
 ```cron
-17 3 * * * cd /opt/dotmdpritter && /usr/bin/node backup.js >> /var/log/dotmd-backup.log 2>&1
+17 3 * * * cd /opt/dotmdpritter && /usr/bin/node backup.js /var/lib/dotmdpritter >> /var/log/dotmd-backup.log 2>&1
 ```
 
 Then copy `backups/` off the machine. A backup on the same disk is not a backup.
@@ -245,17 +262,22 @@ Then copy `backups/` off the machine. A backup on the same disk is not a backup.
 - [ ] `https://your-domain/data/users.json` returns **404**
 - [ ] Schedule `backup.js` and copy the archive off-machine
 - [ ] Register a throwaway account, then delete it, to confirm signup works
-- [ ] `npm test` locally once more after any change (324 assertions)
+- [ ] `npm test` locally once more after any change (501 assertions)
 
 ## 9. Operational limits to be aware of
 
 - **One instance.** In-memory rate limiter, JSON store. Scale = 1.
-- **No email verification or password reset** — no mail transport. Self-service
-  recovery needs an email provider and a token table.
+- **No email verification.** Registration is email + password only; nothing
+  proves the address exists. Password **reset** is implemented: it needs SMTP
+  (`DOTMD_SMTP_*`) to mail the link, otherwise the link is printed in the
+  server log, and `DOTMD_LOCAL_LINKS=1` also returns it to a same-machine
+  browser. Single-use tokens are stored hashed and expire after 30 minutes.
 - **Last write wins.** Two browsers editing the same cloud file overwrite each
   other; no merge, no version history.
 - **Rate limits are per instance and in memory**, so a restart resets them.
-  `deploy/nginx.conf` adds a proxy-level layer for `/api/auth/*`.
+  They key on the real client address only when `DOTMD_TRUST_PROXY=1`; without
+  it every proxied client shares the proxy's bucket. `deploy/nginx.conf` adds a
+  proxy-level layer for `/api/auth/*`.
 - **The JSON store is not a database.** Fine for tens of users; swap
   `server/db.js` for SQLite before thinking about thousands.
 - **Back up before every upgrade.** There is no schema migration.

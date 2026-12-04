@@ -64,6 +64,11 @@ function assertValidName(name, opts = {}) {
   if (raw === '.' || raw === '..') {
     throw new StorageError('Name cannot be "." or "..".');
   }
+  /* A leading dot would make the file invisible to the listing (dotfiles are
+     skipped), leaving something the user can no longer see or manage. */
+  if (raw.startsWith('.')) {
+    throw new StorageError('Name cannot start with a dot.');
+  }
   if (raw.endsWith('.') || raw.endsWith(' ')) {
     throw new StorageError('Name cannot end with a dot.');
   }
@@ -146,7 +151,7 @@ class UserStorage {
     try {
       entries = await fsp.readdir(abs, { withFileTypes: true });
     } catch (err) {
-      if (err.code === 'ENOENT') {
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
         throw new StorageError('That folder does not exist.', 404, 'NOT_FOUND');
       }
       throw new StorageError('Could not read that folder.', 500, 'IO_ERROR');
@@ -189,7 +194,7 @@ class UserStorage {
     try {
       st = await fsp.stat(abs);
     } catch (err) {
-      if (err.code === 'ENOENT') {
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
         throw new StorageError('File not found.', 404, 'NOT_FOUND');
       }
       throw new StorageError('Could not read that file.', 500, 'IO_ERROR');
@@ -208,6 +213,10 @@ class UserStorage {
   /** Create or overwrite a file. */
   async write(rel, content) {
     const abs = this.resolve(rel);
+    if (content !== undefined && content !== null && typeof content !== 'string') {
+      /* Coercing here used to save the literal text "[object Object]". */
+      throw new StorageError('Content must be a string.', 400, 'BAD_CONTENT');
+    }
     const text = String(content == null ? '' : content);
     if (Buffer.byteLength(text, 'utf8') > MAX_FILE_BYTES) {
       throw new StorageError('That file is too large to save (limit 8 MB).', 413, 'TOO_LARGE');
@@ -218,9 +227,24 @@ class UserStorage {
         throw new StorageError('A folder already uses that name.', 409, 'CONFLICT');
       }
     } catch (err) {
+      if (err instanceof StorageError) throw err;
+      /* ENOTDIR: a parent segment is a regular file (Linux reports this where
+         Windows reports ENOENT). That is a conflict, not an internal error. */
+      if (err.code === 'ENOTDIR') {
+        throw new StorageError('A file is already using part of that path.', 409, 'CONFLICT');
+      }
       if (err.code !== 'ENOENT') throw err;
     }
-    ensureDir(path.dirname(abs));
+    try {
+      ensureDir(path.dirname(abs));
+    } catch (err) {
+      /* A parent segment is an existing file (ENOTDIR) or the tree is not
+         createable: a conflict, not an internal error. */
+      if (err.code === 'EEXIST' || err.code === 'ENOTDIR') {
+        throw new StorageError('A file is already using part of that path.', 409, 'CONFLICT');
+      }
+      throw err;
+    }
     await fsp.writeFile(abs, text, 'utf8');
     const st = await fsp.stat(abs);
     return { name: path.basename(abs), path: this.relOf(abs), size: st.size, modifiedAt: st.mtimeMs };
@@ -245,20 +269,41 @@ class UserStorage {
   async rename(fromRel, toName) {
     const fromAbs = this.resolve(fromRel, { kind: 'any' });
     const segments = parseRelPath(fromRel);
-    const targetName = assertValidName(toName, { folder: !MD_EXT.test(String(toName)) });
+
+    let source = null;
+    try {
+      source = await fsp.stat(fromAbs);
+    } catch (err) {
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
+        throw new StorageError('Not found.', 404, 'NOT_FOUND');
+      }
+      throw new StorageError('Could not rename that item.', 500, 'IO_ERROR');
+    }
+
+    /* A file may only be renamed to a Markdown name. Otherwise it would keep
+       its bytes but vanish from every listing and become unreachable. */
+    const isFile = source.isFile();
+    const targetName = assertValidName(toName, { folder: !isFile });
     const toAbs = this.resolve([...segments.slice(0, -1), targetName], {
-      kind: MD_EXT.test(targetName) ? 'file' : 'folder'
+      kind: isFile ? 'file' : 'folder'
     });
 
     if (fromAbs === toAbs) {
       return { name: targetName, path: this.relOf(toAbs), noop: true };
     }
-    try {
-      await fsp.access(toAbs);
-      throw new StorageError('Something with that name already exists.', 409, 'CONFLICT');
-    } catch (err) {
-      if (err instanceof StorageError) throw err;
-      if (err.code !== 'ENOENT') throw err;
+
+    /* Windows and macOS are case-insensitive: "a.md" -> "A.md" is the same
+       entry, so the existence probe must be skipped or every case-only
+       rename is refused as a conflict. */
+    const caseOnly = fromAbs.toLowerCase() === toAbs.toLowerCase();
+    if (!caseOnly) {
+      try {
+        await fsp.access(toAbs);
+        throw new StorageError('Something with that name already exists.', 409, 'CONFLICT');
+      } catch (err) {
+        if (err instanceof StorageError) throw err;
+        if (err.code !== 'ENOENT') throw err;
+      }
     }
     try {
       await fsp.rename(fromAbs, toAbs);
@@ -270,11 +315,13 @@ class UserStorage {
 
   /** Delete a file or a folder (recursively). */
   async remove(rel) {
-    const abs = this.resolve(rel);
+    /* 'any': a folder's name need not end in .md, so the last segment must
+       not be forced through the file-extension check. */
+    const abs = this.resolve(rel, { kind: 'any' });
     try {
       await fsp.access(abs);
     } catch (err) {
-      if (err.code === 'ENOENT') {
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') {
         throw new StorageError('Not found.', 404, 'NOT_FOUND');
       }
       throw new StorageError('Could not remove that item.', 500, 'IO_ERROR');
@@ -292,7 +339,7 @@ class UserStorage {
     try {
       return await fsp.stat(abs);
     } catch (err) {
-      if (err.code === 'ENOENT') return null;
+      if (err.code === 'ENOENT' || err.code === 'ENOTDIR') return null;
       throw new StorageError('Could not stat that item.', 500, 'IO_ERROR');
     }
   }

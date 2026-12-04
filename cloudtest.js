@@ -59,6 +59,10 @@ const Cloud = sandbox.Cloud;
 
 (async function main() {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dotmd-cloud-'));
+  /* The console/dev reset link is opt-in since v1.2.1 (behind a proxy every
+     remote caller looks like loopback); this harness runs as a direct local
+     client, so it switches the escape hatch on. */
+  process.env.DOTMD_LOCAL_LINKS = '1';
   const { port, close } = await startServer({ dataDir, port: 0, quiet: true });
 
   /* Point the sandbox's fetch at this server. */
@@ -154,6 +158,11 @@ const Cloud = sandbox.Cloud;
     const loaded = await Cloud.loadSettings();
     eq('settings round-trip', loaded.accent, 'cyan');
     ok('unknown keys stripped server-side', !('bogus' in loaded));
+
+    /* A partial update must not wipe the rest: the UI sends one changed key. */
+    const merged = await Cloud.syncSettings({ fontSize: 19 });
+    eq('a partial sync keeps the other keys', merged.accent, 'cyan');
+    eq('a partial sync applies the changed key', merged.fontSize, 19);
 
     section('Sign out and back in');
     await Cloud.logout();
@@ -252,6 +261,22 @@ const Cloud = sandbox.Cloud;
     const daveReset = await Cloud.forgotPassword('nobody@example.com');
     eq('an unknown address gets the same message', daveReset.message, asked.message);
     ok('and no link at all', !daveReset.devLink, JSON.stringify(daveReset));
+
+    /* ------------------------------------------- offline detection (M16)
+       A dead server is a transport failure, not "signed out": the editor is
+       local-first and must not be trapped behind a sign-in card. */
+    section('Offline detection');
+
+    const liveFetch = sandbox.fetch;
+    sandbox.fetch = () => Promise.reject(new TypeError('Failed to fetch'));
+    const offlineUser = await Cloud.restoreSession();
+    ok('a transport failure yields no user', offlineUser === null);
+    eq('a transport failure is reported as offline', Cloud.isOffline(), true);
+
+    sandbox.fetch = liveFetch;
+    await Cloud.restoreSession();
+    eq('a successful probe clears the offline flag', Cloud.isOffline(), false);
+
   /* ============================================ static wiring checks
 
        These catch the nastiest class of bug in a browser app: the UI calls
@@ -292,6 +317,10 @@ const Cloud = sandbox.Cloud;
       missingApp.length === 0, 'missing: ' + missingApp.join(', '));
 
     section('Regression: the bugs that made "save" silently do nothing');
+
+    ok('a settings change is pushed to the signed-in account',
+      /pushSettingsSoon/.test(appSrc) && /pushSettingsToServer/.test(appSrc),
+      'settings were pulled from the account but never written back to it');
 
     ok('app.js either receives `global` or never uses it',
       /\(function \(global\)/.test(appSrc) || !/\bglobal\./.test(appSrc),

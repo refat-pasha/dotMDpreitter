@@ -23,7 +23,7 @@ const args = process.argv.slice(2);
 if (args[0] === '--restore') {
   const archive = args[1];
   if (!archive || !fs.existsSync(archive)) {
-    console.error('Usage: node backup.js --restore <archive.tar.gz>');
+    console.error('Usage: node backup.js --restore <archive.tar.gz> --yes');
     process.exit(1);
   }
 
@@ -34,13 +34,63 @@ if (args[0] === '--restore') {
     '-' + p(now.getHours()) + p(now.getMinutes()) + p(now.getSeconds());
   const rollback = target + '.replaced-' + stamp;
 
-  console.log('Restoring into ' + target);
-  console.log('The current data directory will be moved aside, not merged.');
-
   if (!fs.existsSync(target)) {
     console.error('Nothing to restore over — no data directory at ' + target);
     process.exit(1);
   }
+
+  /* A restore moves the live directory aside, so it is never implicit: the
+     operator has to say --yes (or --force). An accidental invocation used to
+     overwrite real data with whatever archive was named. */
+  const confirmed = args.includes('--yes') || args.includes('--force');
+  if (!confirmed) {
+    console.error('This would move ' + target + ' aside and replace it with ' + archive + '.');
+    console.error('Stop the server first, then re-run with --yes to confirm.');
+    process.exit(1);
+  }
+
+  /* Verify the archive before touching anything: it must be a readable tar
+     whose members stay inside the data directory and that actually contains
+     users.json. That rejects both a stray tarball and a traversal payload. */
+  let listing = '';
+  try {
+    listing = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' });
+  } catch (err) {
+    console.error('Archive is not readable:', err.message);
+    process.exit(1);
+  }
+  const members = listing.split(/\r?\n/).map((m) => m.trim()).filter(Boolean);
+  const escapes = members.filter((m) => m.startsWith('/') || m.split('/').indexOf('..') !== -1);
+  if (escapes.length) {
+    console.error('Archive contains paths outside the data directory:');
+    console.error('  ' + escapes.slice(0, 5).join('\n  '));
+    process.exit(1);
+  }
+  if (!members.some((m) => /^\.?\/?users\.json$/.test(m))) {
+    console.error('That archive does not look like a dotMDpritter snapshot');
+    console.error('(no users.json at its root). Refusing to replace ' + target + '.');
+    process.exit(1);
+  }
+
+  /* Refuse while the server looks alive: it keeps its own copy in memory and
+     would rewrite the just-restored files on the next save, silently undoing
+     the rollback. */
+  if (!args.includes('--force')) {
+    const stamps = ['users.json', 'sessions.json', 'resets.json']
+      .map((f) => path.join(target, f))
+      .filter((f) => fs.existsSync(f))
+      .map((f) => fs.statSync(f).mtimeMs);
+    const newest = stamps.length ? Math.max.apply(null, stamps) : 0;
+    if (newest && Date.now() - newest < 10 * 60 * 1000) {
+      console.error('The data directory was written to in the last 10 minutes,');
+      console.error('so a server is probably still running.');
+      console.error('Stop the service first, then re-run with --force to override.');
+      process.exit(1);
+    }
+  }
+
+  console.log('Restoring into ' + target);
+  console.log('The current data directory will be moved aside, not merged.');
 
   /* tar overwrites but never deletes, so extracting in place would leave
      files created after the snapshot behind and silently not roll back.

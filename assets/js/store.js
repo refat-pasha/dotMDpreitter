@@ -98,7 +98,13 @@
     docs: [],
     activeId: null,
     settings: Object.assign({}, DEFAULT_SETTINGS),
-    _listeners: { change: [], save: [] },
+    /* Honoured by setContent(): with autosave off, a write happens only on an
+       explicit flush (blur, document switch, unload). */
+    autoSave: true,
+    storageError: null,
+    DOCS_KEY: LS_DOCS,
+    SETTINGS_KEY: LS_SETTINGS,
+    _listeners: { change: [], save: [], 'storage-error': [] },
     _saveTimer: null,
 
     /* ---- lifecycle ---- */
@@ -111,6 +117,7 @@
 
       this.docs = list;
       this.settings = Object.assign({}, DEFAULT_SETTINGS, readJSON(LS_SETTINGS, {}));
+      this.autoSave = this.settings.autoSave !== false;
 
       var wanted = readJSON(LS_ACTIVE, null);
       this.activeId = this.docs.some(function (d) { return d.id === wanted; })
@@ -200,7 +207,9 @@
       if (!doc || doc.content === content) return false;
       doc.content = content;
       doc.updatedAt = Date.now();
-      this.persist();
+      /* The "Autosave to browser storage" switch is honoured here; otherwise
+         every keystroke wrote the whole document array regardless. */
+      if (this.autoSave !== false) this.persist();
       return true;
     },
 
@@ -263,6 +272,11 @@
         return;
       }
       this.settings[key] = value;
+      if (key === 'autoSave') {
+        this.autoSave = value !== false;
+        /* Switching autosave off must not strand edits already in memory. */
+        if (this.autoSave) this.persist();
+      }
       writeJSON(LS_SETTINGS, this.settings);
       this.emit('change', { reason: 'setting', key: key, value: value });
     },
@@ -281,11 +295,39 @@
 
       var run = function () {
         var ok = writeJSON(LS_DOCS, self.docs);
+        self.storageError = ok ? null
+          : 'Browser storage is full or unavailable; changes are only in memory.';
         self.emit('save', { ok: ok });
+        if (!ok) self.emit('storage-error', { message: self.storageError });
       };
 
       if (immediate) run();
       else this._saveTimer = setTimeout(run, 500);
+    },
+
+    /** Write now, cancelling any pending debounce. */
+    flush: function () {
+      this.persist(true);
+    },
+
+    /**
+     * Re-read documents written by another tab. Returns true when the store
+     * changed, so the caller can re-render instead of silently clobbering.
+     */
+    reload: function () {
+      var raw = readJSON(LS_DOCS, null);
+      var list = Array.isArray(raw) ? raw.map(sanitizeDoc).filter(Boolean) : [];
+      if (!list.length) return false;
+
+      this.docs = list;
+      var active = this.activeId;
+      if (!this.docs.some(function (d) { return d.id === active; })) {
+        this.activeId = this.docs[0].id;
+      }
+      this.settings = Object.assign({}, DEFAULT_SETTINGS, readJSON(LS_SETTINGS, {}));
+      this.autoSave = this.settings.autoSave !== false;
+      this.emit('change', { reason: 'external' });
+      return true;
     },
 
     clearAll: function () {

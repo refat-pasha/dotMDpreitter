@@ -46,6 +46,10 @@ const sandbox = {
 sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
 sandbox.navigator = { clipboard: null, userAgent: 'node' };
+/* The browser provides DOMPurify before markdown.js runs (it is a vendored
+   script tag); this sandbox needs the same order. The identity sanitizer lets
+   the rendering assertions below inspect marked's output unmodified. */
+sandbox.DOMPurify = { sanitize: (html) => html };
 sandbox.localStorage = (() => {
   const m = new Map();
   return {
@@ -327,6 +331,53 @@ ok('falls back to the welcome document',
   Store.docs.length === 1 && Store.docs[0].name === 'welcome.md');
 eq('falls back to default settings', Store.settings.accent, 'indigo');
 
+/* ============================================ persistence safety */
+
+section('Store: autosave switch, failed writes and cross-tab reload');
+
+/* Autosave off: typing must not rewrite storage. */
+Store.setSetting('autoSave', false);
+SANDBOX_STORE.removeItem('dotmdpritter.docs.v1');
+const autosaveId = Store.active.id;
+Store.setContent(autosaveId, 'typed with autosave off');
+eq('autosave off leaves the docs array unwritten',
+  SANDBOX_STORE.getItem('dotmdpritter.docs.v1'), null);
+Store.flush();
+ok('flush writes the pending edit',
+  String(SANDBOX_STORE.getItem('dotmdpritter.docs.v1')).includes('typed with autosave off'));
+
+Store.setSetting('autoSave', true);
+Store.setContent(autosaveId, 'typed with autosave on');
+ok('autosave on schedules a write', Store._saveTimer !== null);
+Store.flush();
+
+/* A failing write must be reported, not just logged. */
+let saveReport = null;
+let storageEvents = 0;
+Store.on('save', function (p) { saveReport = p; });
+Store.on('storage-error', function () { storageEvents++; });
+
+const realSetItem = SANDBOX_STORE.setItem;
+SANDBOX_STORE.setItem = function () { throw new Error('QuotaExceededError'); };
+Store.persist(true);
+SANDBOX_STORE.setItem = realSetItem;
+
+ok('a failed write is reported as ok:false', !!saveReport && saveReport.ok === false);
+eq('a failed write raises one storage-error event', storageEvents, 1);
+ok('the failure message is exposed for the UI',
+  typeof Store.storageError === 'string' && Store.storageError.length > 0);
+
+/* Another tab appends a document; reload must adopt it, not clobber it. */
+const mirrored = JSON.parse(String(SANDBOX_STORE.getItem('dotmdpritter.docs.v1')));
+mirrored.push({
+  id: 'xfromtab2', name: 'from-tab-2.md', content: '# other tab', notes: [],
+  createdAt: Date.now(), updatedAt: Date.now(), lastSavedAt: 0
+});
+SANDBOX_STORE.setItem('dotmdpritter.docs.v1', JSON.stringify(mirrored));
+ok('reload adopts a document written by another tab',
+  Store.reload() && Store.get('xfromtab2') !== null);
+ok('reload keeps the active document when it still exists', !!Store.get(Store.activeId));
+
 /* ============================================================ exports */
 
 section('Exporters: filenames and standalone documents');
@@ -471,6 +522,78 @@ eq('task markers inside a fenced code block are skipped',
 
 eq('uppercase X is normalised to lowercase x',
   MD.setTaskChecked('- [X] done', 0, false), '- [ ] done');
+
+/* A task inside a blockquote still renders a checkbox, so its source line
+   must be found too -- otherwise every later index ticks the wrong task. */
+const quotedTaskSrc = '> - [ ] quoted task\n\n- [ ] plain task\n';
+eq('a task inside a blockquote is mapped to its own line',
+  MD.findTaskLine(quotedTaskSrc, 0).line, 0);
+eq('ticking a quoted task rewrites the quoted line',
+  MD.setTaskChecked(quotedTaskSrc, 0, true),
+  '> - [x] quoted task\n\n- [ ] plain task\n');
+eq('the task after a quoted one keeps its index',
+  MD.findTaskLine(quotedTaskSrc, 1).line, 2);
+
+/* ============================================ render-pipeline regressions */
+
+section('Render pipeline must not rewrite code, tags or link tails');
+
+/* `==` used to be rewritten inside code, injecting a <mark> into the sample. */
+ok('== inside a code fence is left alone',
+  MD.render('```js\nconst ok = a == b == c;\n```').includes('a == b == c'), 'code sample was rewritten');
+ok('== inside inline code is left alone',
+  MD.render('Run `a == b == c` first.').includes('a == b == c'), 'inline code was rewritten');
+ok('== in ordinary prose still highlights',
+  MD.render('this is ==important== text').includes('<mark>important</mark>'));
+
+/* Typography used to rewrite quotes inside raw HTML and link titles. */
+ok('a raw HTML attribute survives typography',
+  MD.typography('<a href="https://example.com/x">go</a>')
+    .includes('href="https://example.com/x"'));
+ok("a single-quoted HTML attribute survives typography",
+  MD.typography("<img src='https://example.com/p.png' alt='p'>")
+    .includes("src='https://example.com/p.png'"));
+ok('a Markdown link title survives typography',
+  MD.typography('[docs](https://example.com "the docs")')
+    .includes('"the docs"'));
+ok('typography still applies to the prose around a tag',
+  MD.typography('<b>wait...</b>').includes('wait\u2026'));
+eq('a link with a title renders as a link',
+  MD.render('[docs](https://example.com "the docs")', { typography: false }).trim(),
+  '<p><a href="https://example.com" title="the docs">docs</a></p>');
+
+/* Plain text and statistics */
+ok('underscores inside identifiers survive toPlainText',
+  MD.toPlainText('Set max_buffer_size and snake_case_name here.')
+    .includes('max_buffer_size'));
+ok('emphasis still unwraps',
+  MD.toPlainText('a *word* and _another_').indexOf('word') !== -1);
+eq('character count is counted in code points',
+  MD.stats('one \uD83D\uDE42 two').chars, 9);
+
+/* ================================================ sanitizer policy (M14/M13) */
+
+section('Sanitizer policy and fail-closed behaviour');
+
+const cfg = MD.purifyConfig;
+ok('iframe is not an allowed tag', cfg.ALLOWED_TAGS.indexOf('iframe') === -1);
+ok('embedded media tags are not allowed',
+  cfg.ALLOWED_TAGS.indexOf('video') === -1 &&
+  cfg.ALLOWED_TAGS.indexOf('audio') === -1 &&
+  cfg.ALLOWED_TAGS.indexOf('source') === -1);
+ok('the inline style attribute is not allowed', cfg.ALLOWED_ATTR.indexOf('style') === -1);
+ok('style is explicitly forbidden as a tag', cfg.FORBID_TAGS.indexOf('style') !== -1);
+ok('event-handler markup cannot be added through ADD_ATTR',
+  cfg.ADD_ATTR.indexOf('onerror') === -1 && cfg.ADD_ATTR.indexOf('onload') === -1);
+
+/* Without DOMPurify the renderer must not hand raw HTML to innerHTML. */
+const savedPurify = sandbox.DOMPurify;
+delete sandbox.DOMPurify;
+const unsanitised = MD.render('<img src=x onerror=alert(1)>');
+ok('a missing sanitizer fails closed', !/<img/i.test(unsanitised), unsanitised);
+ok('the source is shown as escaped text instead',
+  unsanitised.indexOf('&lt;img') !== -1, unsanitised);
+sandbox.DOMPurify = savedPurify;
 
 /* ================================================================ end */
 

@@ -6,7 +6,7 @@
 <title>dotMDpritter — Markdown Editor &amp; Note Studio</title>
 <meta name="description" content="A beautiful offline-capable Markdown editor with margin notes, PDF and DOC export." />
 <meta http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; form-action 'none'; base-uri 'none'; object-src 'none'" />
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; form-action 'none'; base-uri 'none'; object-src 'none'; frame-src 'none'; frame-ancestors 'none'" />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%93%8D%EF%B8%8F%3C/text%3E%3C/svg%3E" />
 <link rel="stylesheet" href="assets/css/theme.css" />
 <link rel="stylesheet" href="assets/css/app.css" />
@@ -387,6 +387,11 @@
     </form>
 
     <p class="auth-error" id="authError" role="alert"></p>
+
+    <!-- The editor itself needs no account; cloud folders are optional. -->
+    <button type="button" class="auth-link auth-offline" id="authOffline">
+      Continue without an account
+    </button>
   </div>
 </div>
 
