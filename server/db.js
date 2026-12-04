@@ -176,11 +176,16 @@ class Database {
     });
   }
 
-  /** Drop every outstanding token for a user (after a successful reset). */
-  deleteResetsForUser(userId) {
+  /**
+   * Drop outstanding tokens for a user (after a successful reset).
+   * @param {string} userId
+   * @param {string} [exceptHash] keep this token, used right after issuing it
+   */
+  deleteResetsForUser(userId, exceptHash) {
     return this.resets.update((d) => {
       let n = 0;
       for (const [k, v] of Object.entries(d.resets)) {
+        if (k === exceptHash) continue;
         if (v && v.userId === userId) { delete d.resets[k]; n++; }
       }
       return n;

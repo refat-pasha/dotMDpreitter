@@ -59,6 +59,10 @@ const Cloud = sandbox.Cloud;
 
 (async function main() {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dotmd-cloud-'));
+  /* The console/dev reset link is opt-in since v1.2.1 (behind a proxy every
+     remote caller looks like loopback); this harness runs as a direct local
+     client, so it switches the escape hatch on. */
+  process.env.DOTMD_LOCAL_LINKS = '1';
   const { port, close } = await startServer({ dataDir, port: 0, quiet: true });
 
   /* Point the sandbox's fetch at this server. */

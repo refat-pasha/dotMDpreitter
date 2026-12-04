@@ -43,11 +43,22 @@ const ALLOWED_SETTINGS = [
   'sidebar', 'notesOpen', 'syncScroll', 'autoSave', 'typography', 'lineNums'
 ];
 
+/**
+ * Keep only known keys with bounded JSON-scalar values.
+ *
+ * Settings are mirrored into ``users.json``, so a client must not be able to
+ * pin arbitrary nested objects (or megabytes) there. Objects, arrays and
+ * functions are dropped rather than coerced.
+ */
 function sanitizeSettings(input) {
   const out = {};
-  if (!input || typeof input !== 'object') return out;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return out;
   for (const key of ALLOWED_SETTINGS) {
-    if (Object.prototype.hasOwnProperty.call(input, key)) out[key] = input[key];
+    if (!Object.prototype.hasOwnProperty.call(input, key)) continue;
+    const value = input[key];
+    if (value === null || typeof value === 'boolean') { out[key] = value; continue; }
+    if (typeof value === 'number' && Number.isFinite(value)) { out[key] = value; continue; }
+    if (typeof value === 'string') { out[key] = value.slice(0, 200); continue; }
   }
   return out;
 }
@@ -116,9 +127,18 @@ class Api {
     this.resetLimiter = new RateLimiter(5, 60 * 60 * 1000);
     this._sweep = setInterval(() => {
       this.loginLimiter.sweep();
+      this.registerLimiter.sweep();
       this.resetLimiter.sweep();
     }, 5 * 60 * 1000);
     if (this._sweep.unref) this._sweep.unref();
+  }
+
+  /** Release timers; called from server shutdown so tests do not leak them. */
+  close() {
+    if (this._sweep) {
+      clearInterval(this._sweep);
+      this._sweep = null;
+    }
   }
 
   /**
@@ -132,6 +152,46 @@ class Api {
     const proto = String(h['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
     if (proto === 'https') return true;
     return String(h['x-forwarded-ssl'] || '').toLowerCase() === 'on';
+  }
+
+  /** Env switches are read per request so operators (and tests) can toggle. */
+  flag(name) {
+    return /^(1|true|yes|on)$/i.test(String(process.env[name] || '').trim());
+  }
+
+  /**
+   * Trust ``X-Forwarded-*`` only when the operator says a proxy sits in front.
+   * Without this flag those headers are ignored, so a client cannot forge its
+   * own address, scheme or host.
+   */
+  trustProxy() {
+    return this.flag('DOTMD_TRUST_PROXY');
+  }
+
+  /**
+   * The console/dev reset link exists for a single-user local instance.
+   * It is opt-in because behind a reverse proxy every remote client looks
+   * like loopback and would otherwise be handed a working token.
+   */
+  localDevLinks() {
+    return this.flag('DOTMD_LOCAL_LINKS');
+  }
+
+  /**
+   * True only for a browser on this machine that did not arrive through a
+   * proxy: loopback socket AND no forwarding headers of any kind.
+   */
+  isDirectLocalRequest(req) {
+    if (!this.localDevLinks()) return false;
+
+    const remote = String((req.socket && req.socket.remoteAddress) || '');
+    const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+    if (!loopback) return false;
+
+    const h = req.headers || {};
+    const proxied = h['x-forwarded-for'] || h['x-forwarded-host'] || h['x-forwarded-proto'] ||
+      h['x-forwarded-ssl'] || h['x-real-ip'] || h['forwarded'];
+    return !proxied;
   }
 
   storageFor(userId) {
@@ -171,11 +231,11 @@ class Api {
     if (seg[0] === 'health' && method === 'GET') {
       let writable = true;
       try {
-        const fs = require('fs');
-        const path = require('path');
-        const probe = path.join(this.usersDir, '.health');
-        fs.writeFileSync(probe, String(Date.now()), 'utf8');
-        fs.unlinkSync(probe);
+        const fsp = require('fs').promises;
+        const probe = require('path').join(this.usersDir, '.health');
+        /* Async so an unauthenticated probe cannot block the event loop. */
+        await fsp.writeFile(probe, String(Date.now()), 'utf8');
+        await fsp.unlink(probe);
       } catch (e) {
         writable = false;
         console.error('[health] data dir not writable:', e.message);
@@ -213,7 +273,10 @@ class Api {
         if (method === 'PUT') {
           const user = this.requireUser(req);
           const body = await this.body(req);
-          const next = sanitizeSettings(body.settings);
+          const patch = sanitizeSettings(body.settings);
+          /* Merge, not replace: a client that sends one changed key must not
+             wipe every other preference stored on the account. */
+          const next = Object.assign({}, user.settings || {}, patch);
           await this.db.updateUser(user.id, { settings: next });
           return this.json(res, 200, { settings: next });
         }
@@ -279,7 +342,7 @@ class Api {
   /* ---------------------------------------------------------- auth */
 
   async register(req, res) {
-    const ip = clientIp(req);
+    const ip = clientIp(req, this.trustProxy());
     const gate = this.registerLimiter.hit(ip);
     if (!gate.allowed) {
       return this.fail(res, new ApiError(
@@ -323,7 +386,7 @@ class Api {
   }
 
   async login(req, res) {
-    const ip = clientIp(req);
+    const ip = clientIp(req, this.trustProxy());
     const gate = this.loginLimiter.hit(ip);
     if (!gate.allowed) {
       return this.fail(res, new ApiError(
@@ -380,6 +443,9 @@ class Api {
       return this.fail(res, new ApiError(
         `Password must be at least ${MIN_PASSWORD} characters.`, 400, 'WEAK_PASSWORD'));
     }
+    if (next.length > 200) {
+      return this.fail(res, new ApiError('Password is too long.', 400, 'WEAK_PASSWORD'));
+    }
 
     await this.db.updateUser(user.id, { passwordHash: await hashPassword(next) });
     // Invalidate every other session, then re-issue this one.
@@ -399,11 +465,21 @@ class Api {
   resetBaseUrl(req) {
     const configured = String(process.env.DOTMD_PUBLIC_URL || '').trim().replace(/\/+$/, '');
     if (configured) return configured;
-    // X-Forwarded-Proto/Host let this work behind nginx/Caddy unchanged.
-    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim()
-      || (this.requestIsSecure(req) ? 'https' : 'http');
-    const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:4173')
-      .split(',')[0].trim();
+
+    const h = req.headers || {};
+    const first = (v) => String(v || '').split(',')[0].trim();
+    const trust = this.trustProxy();
+
+    /* A forwarded host is only consulted when a proxy is configured, and it
+       is always re-validated: a reset link must never point at an arbitrary
+       attacker-chosen origin. */
+    const host = safeHostName((trust ? first(h['x-forwarded-host']) : '') || first(h.host) || 'localhost:4173');
+
+    const forwardedProto = trust ? first(h['x-forwarded-proto']).toLowerCase() : '';
+    const proto = forwardedProto === 'https' || forwardedProto === 'http'
+      ? forwardedProto
+      : (this.requestIsSecure(req) ? 'https' : 'http');
+
     return `${proto}://${host}`;
   }
 
@@ -415,7 +491,7 @@ class Api {
    * which email addresses have accounts.
    */
   async forgotPassword(req, res) {
-    const ip = clientIp(req);
+    const ip = clientIp(req, this.trustProxy());
     const gate = this.resetLimiter.hit(ip);
     if (!gate.allowed) {
       return this.fail(res, new ApiError(
@@ -432,11 +508,12 @@ class Api {
     const user = this.db.findUserByEmail(email);
     if (!user) return this.json(res, 200, { ok: true, message: generic });
 
-    // Any earlier unused links are dropped so only the newest one works.
-    await this.db.deleteResetsForUser(user.id);
-
+    /* Issue the new token first, then send. Older links are only retired once
+       something was actually delivered: deleting them up-front would lock the
+       user out whenever SMTP is broken while the API still answers "sent". */
     const token = createResetToken();
-    await this.db.putReset(hashResetToken(token), {
+    const hash = hashResetToken(token);
+    await this.db.putReset(hash, {
       userId: user.id,
       createdAt: Date.now(),
       expiresAt: Date.now() + RESET_TTL_MS
@@ -464,18 +541,32 @@ class Api {
       ].join('\n')
     });
 
-    console.log(`[auth] reset requested for ${email} (delivered: ${result.delivered})`);
+    /* "No SMTP configured" is not a failure: the message (with the link) went
+       to the server console, which is a real delivery for a local instance. */
+    const consolePath = result.reason === 'smtp-not-configured';
+    const delivered = !!result.delivered || consolePath;
 
-    // When no mail server is configured the link went to the console instead,
-    // so return it to the caller on a loopback connection. That keeps a local
-    // or single-user instance usable without any SMTP setup at all, while a
-    // remote caller still learns nothing.
-    const remote = String(req.socket.remoteAddress || '');
-    const isLocal = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+    if (delivered) {
+      await this.db.deleteResetsForUser(user.id, hash);
+    } else {
+      // Nobody received anything: withdraw this token, keep any earlier link.
+      await this.db.deleteReset(hash);
+      console.error(`[auth] reset mail for ${email} could not be delivered (${result.reason || 'unknown'}); ` +
+        'the previous link was left intact.');
+    }
+
+    console.log(`[auth] reset requested for ${email} (delivered: ${!!result.delivered})`);
+
+    /* Hand the link back only when it is still valid AND the caller is a
+       direct loopback browser with the dev escape hatch switched on. */
+    const devLink = (delivered && !result.delivered && this.isDirectLocalRequest(req))
+      ? { devLink: link, emailConfigured: false }
+      : {};
+
     return this.json(res, 200, {
       ok: true,
       message: generic,
-      ...(!result.delivered && isLocal ? { devLink: link, emailConfigured: false } : {})
+      ...devLink
     });
   }
 
@@ -528,25 +619,44 @@ class Api {
   body(req) {
     return new Promise((resolve, reject) => {
       let size = 0;
+      let settled = false;
       const chunks = [];
+
+      const settle = (err, value) => {
+        if (settled) return;
+        settled = true;
+        if (err) reject(err);
+        else resolve(value);
+      };
+
       req.on('data', (c) => {
+        if (settled) return;
         size += c.length;
         if (size > MAX_BODY_BYTES) {
-          reject(new ApiError('Request body too large.', 413, 'TOO_LARGE'));
-          req.destroy();
+          const err = new ApiError('Request body too large.', 413, 'TOO_LARGE');
+          err.oversize = true;
+          /* Drain rather than destroy: the socket has to stay alive long
+             enough for the 413 to reach the client. The response sets
+             Connection: close, so it is torn down cleanly afterwards. */
+          req.resume();
+          settle(err);
           return;
         }
         chunks.push(c);
       });
+
       req.on('end', () => {
-        if (!chunks.length) return resolve({});
+        if (settled) return;
+        if (!chunks.length) return settle(null, {});
         try {
-          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          settle(null, JSON.parse(Buffer.concat(chunks).toString('utf8')));
         } catch (err) {
-          reject(new ApiError('Malformed JSON body.', 400, 'BAD_JSON'));
+          settle(new ApiError('Malformed JSON body.', 400, 'BAD_JSON'));
         }
       });
-      req.on('error', reject);
+
+      req.on('error', (err) => settle(err));
+      req.on('aborted', () => settle(new ApiError('Request aborted.', 400, 'ABORTED')));
     });
   }
 
@@ -562,6 +672,11 @@ class Api {
   }
 
   fail(res, err) {
+    if (err && err.oversize && !res.headersSent) {
+      /* The client may still be uploading; close after the answer so it sees
+         the 413 instead of a connection reset. */
+      res.setHeader('Connection', 'close');
+    }
     return this.json(res, err.status || 400, {
       error: err.message || 'Request failed',
       code: err.code || 'BAD_REQUEST'
@@ -569,8 +684,29 @@ class Api {
   }
 }
 
-function clientIp(req) {
+function clientIp(req, trustProxy) {
+  const h = (req && req.headers) || {};
+  if (trustProxy) {
+    const real = String(h['x-real-ip'] || '').split(',')[0].trim();
+    const chain = String(h['x-forwarded-for'] || '').split(',')
+      .map((s) => s.trim()).filter(Boolean);
+    const candidate = real || chain[0] || '';
+    /* Only a syntactically valid address may become a limiter key, so a
+       forged header cannot create unlimited fresh buckets. */
+    if (candidate && require('net').isIP(candidate)) return candidate;
+  }
   return (req.socket && req.socket.remoteAddress) || 'unknown';
+}
+
+/**
+ * A reset link host must be a bare host[:port]; anything else (slashes,
+ * userinfo, whitespace, quotes) is replaced with the safe default.
+ * @param {string} raw
+ * @returns {string}
+ */
+function safeHostName(raw) {
+  const host = String(raw || '').trim();
+  return /^[A-Za-z0-9.\-[\]:]{1,255}$/.test(host) ? host : 'localhost:4173';
 }
 
 module.exports = { Api, ApiError, RateLimiter, sanitizeSettings, publicUser, CSRF_HEADER };

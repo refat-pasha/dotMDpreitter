@@ -152,10 +152,10 @@ function fakeSmtpServer() {
 
 let COOKIE = '';
 
-function request(port, method, urlPath, body) {
+function request(port, method, urlPath, body, extraHeaders) {
   return new Promise((resolve, reject) => {
     const data = body === undefined ? null : Buffer.from(JSON.stringify(body));
-    const headers = { 'X-DotMD': '1' };
+    const headers = Object.assign({ 'X-DotMD': '1' }, extraHeaders || {});
     if (COOKIE) headers.Cookie = COOKIE;
     if (data) {
       headers['Content-Type'] = 'application/json';
@@ -185,6 +185,54 @@ function request(port, method, urlPath, body) {
 }
 
 function clearCookieJar() { COOKIE = ''; }
+
+/**
+ * POST a raw (possibly enormous) body and report the status the client
+ * actually saw. A socket reset resolves as status 0, which is precisely the
+ * failure the 413 regression test is looking for.
+ * @param {number} port
+ * @param {string} method
+ * @param {string} urlPath
+ * @param {string} payload
+ * @param {object} headers
+ */
+function rawRequest(port, method, urlPath, payload, headers) {
+  return new Promise((resolve) => {
+    let finished = false;
+    const finish = (result) => {
+      if (finished) return;
+      finished = true;
+      resolve(result);
+    };
+    const req = http.request({
+      host: '127.0.0.1', port, method, path: urlPath,
+      headers: Object.assign({ 'Content-Length': Buffer.byteLength(payload) }, headers || {})
+    }, (res) => {
+      let raw = '';
+      const payloadOf = () => {
+        let json = null;
+        try { json = JSON.parse(raw); } catch (_) { /* not JSON */ }
+        finish({ status: res.statusCode, body: json, raw });
+      };
+      /* The server may close the connection right after answering, so the
+         status matters more than a complete body read. */
+      res.on('data', (c) => { raw += c; });
+      res.on('end', payloadOf);
+      res.on('error', payloadOf);
+      res.on('close', () => { if (!res.complete) payloadOf(); });
+    });
+    req.on('error', (err) => finish({ status: 0, error: err.code || err.message }));
+    req.write(payload);
+    req.end();
+  });
+}
+
+/* The console/dev reset link is an explicit opt-in since v1.2.1: behind a
+   reverse proxy every remote caller looks like loopback. The reset section
+   below needs it to read the token it would otherwise mail. */
+process.env.DOTMD_LOCAL_LINKS = '1';
+delete process.env.DOTMD_TRUST_PROXY;
+delete process.env.DOTMD_SECURE;
 
 /* ------------------------------------------------------------- main */
 
@@ -595,6 +643,207 @@ async function run() {
     eq('repeated reset requests are throttled', last.status, 429);
     eq('the throttle reports the right code', last.body.code, 'RATE_LIMITED');
     clearResetLimit();
+
+    /* ------------------------------------------- reset link safety (C1/C2)
+       The dev link must never reach a caller that is not a direct local
+       browser, and a forwarded host must never move it to another origin. */
+    section('Reset link safety');
+
+    delete process.env.DOTMD_LOCAL_LINKS;
+    clearResetLimit();
+    const noOptIn = await request(P, 'POST', '/api/auth/forgot',
+      { email: 'reset@example.com' });
+    eq('forgot still answers 200 without the dev flag', noOptIn.status, 200);
+    ok('no reset link without DOTMD_LOCAL_LINKS',
+      !noOptIn.body.devLink, JSON.stringify(noOptIn.body));
+    process.env.DOTMD_LOCAL_LINKS = '1';
+
+    clearResetLimit();
+    const proxiedReq = await request(P, 'POST', '/api/auth/forgot',
+      { email: 'reset@example.com' },
+      { 'X-Forwarded-For': '203.0.113.9', 'X-Forwarded-Proto': 'https' });
+    ok('a proxied request is handed no dev link', !proxiedReq.body.devLink,
+      JSON.stringify(proxiedReq.body));
+
+    const fakeReq = (headers) => ({ headers, socket: { remoteAddress: '127.0.0.1' } });
+
+    ok('a forwarded host is ignored while no proxy is trusted',
+      !api.resetBaseUrl(fakeReq({ host: 'app.example', 'x-forwarded-host': 'evil.example' }))
+        .includes('evil.example'));
+
+    process.env.DOTMD_TRUST_PROXY = '1';
+    try {
+      eq('a trusted forwarded host is honoured',
+        api.resetBaseUrl(fakeReq({ 'x-forwarded-host': 'notes.corp.example', 'x-forwarded-proto': 'https' })),
+        'https://notes.corp.example');
+      ok('a malicious forwarded host is replaced with a safe default',
+        api.resetBaseUrl(fakeReq({ 'x-forwarded-host': 'evil.example/steal' }))
+          .startsWith('http://localhost:4173'), 'got ' +
+          api.resetBaseUrl(fakeReq({ 'x-forwarded-host': 'evil.example/steal' })));
+    } finally {
+      delete process.env.DOTMD_TRUST_PROXY;
+    }
+
+    process.env.DOTMD_PUBLIC_URL = 'https://notes.example.com/';
+    try {
+      eq('DOTMD_PUBLIC_URL wins over request headers',
+        api.resetBaseUrl(fakeReq({ host: 'app.example' })), 'https://notes.example.com');
+    } finally {
+      delete process.env.DOTMD_PUBLIC_URL;
+    }
+
+    /* ------------------------------------- reset delivery failures (M1)
+       A send that fails must not destroy the link the user already holds,
+       and must not be reported as a delivery. */
+    section('Reset delivery failures keep the previous link');
+
+    clearResetLimit();
+    const beforeFail = await request(P, 'POST', '/api/auth/forgot',
+      { email: 'reset@example.com' });
+    const survivingToken = new URL(beforeFail.body.devLink).searchParams.get('reset');
+
+    const smtpBefore = Object.assign({}, process.env);
+    process.env.DOTMD_SMTP_HOST = '127.0.0.1';
+    process.env.DOTMD_SMTP_PORT = '1';            // nothing listens: send fails
+    process.env.DOTMD_SMTP_USER = 'me@example.com';
+    process.env.DOTMD_SMTP_PASS = 'x';
+    delete process.env.DOTMD_SMTP_INSECURE;
+
+    clearResetLimit();
+    const failedSend = await request(P, 'POST', '/api/auth/forgot',
+      { email: 'reset@example.com' });
+    eq('a failed send still answers 200 (no enumeration)', failedSend.status, 200);
+    eq('a failed send keeps the generic message',
+      failedSend.body.message, beforeFail.body.message);
+    ok('a failed send hands back no dead link', !failedSend.body.devLink,
+      JSON.stringify(failedSend.body));
+
+    for (const k of ['DOTMD_SMTP_HOST', 'DOTMD_SMTP_PORT', 'DOTMD_SMTP_USER', 'DOTMD_SMTP_PASS']) {
+      if (smtpBefore[k] === undefined) delete process.env[k];
+      else process.env[k] = smtpBefore[k];
+    }
+
+    clearCookieJar();
+    r = await request(P, 'POST', '/api/auth/reset',
+      { token: survivingToken, password: 'kept working password' });
+    eq('the previously issued link still works after a failed send', r.status, 200);
+    await db.resets.update((d) => { d.resets = {}; });
+    clearCookieJar();
+
+    /* -------------------------------- DOTMD_SECURE + trusted proxy (M2/M3) */
+    section('DOTMD_SECURE and trusted proxies');
+
+    const secureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dotmd-secure-'));
+    process.env.DOTMD_SECURE = '1';
+    let secureServer = null;
+    try {
+      secureServer = await startServer({ dataDir: secureDir, port: 0, quiet: true });
+      clearCookieJar();
+      const reg = await request(secureServer.port, 'POST', '/api/auth/register',
+        { email: 'secure@example.com', password: 'secure password' });
+      ok('DOTMD_SECURE=1 marks the session cookie Secure',
+        /; Secure/i.test(String(reg.headers['set-cookie'])),
+        String(reg.headers['set-cookie']));
+      clearCookieJar();
+    } finally {
+      delete process.env.DOTMD_SECURE;
+      if (secureServer) await secureServer.close();
+      fs.rmSync(secureDir, { recursive: true, force: true });
+    }
+
+    process.env.DOTMD_TRUST_PROXY = '1';
+    try {
+      api.loginLimiter.hits.clear();
+      let blocked = null;
+      for (let i = 0; i < 10; i++) {
+        blocked = await request(P, 'POST', '/api/auth/login',
+          { email: 'nobody@example.com', password: 'wrong' + i },
+          { 'X-Forwarded-For': '198.51.100.7' });
+        if (blocked.status === 429) break;
+      }
+      eq('one real client address exhausts its own bucket', blocked.status, 429);
+
+      const otherClient = await request(P, 'POST', '/api/auth/login',
+        { email: 'nobody@example.com', password: 'still wrong' },
+        { 'X-Forwarded-For': '203.0.113.44' });
+      eq('a different client address shares no bucket', otherClient.status, 401);
+    } finally {
+      delete process.env.DOTMD_TRUST_PROXY;
+      api.loginLimiter.hits.clear();
+    }
+
+    /* ------------------------------------------ storage regressions */
+    section('Storage regressions');
+
+    api.registerLimiter.hits.clear();
+    clearCookieJar();
+    await request(P, 'POST', '/api/auth/register',
+      { email: 'storage' + Date.now() + '@example.com', password: 'storage password' });
+
+    const plainFolder = await request(P, 'POST', '/api/files/folder', { path: 'notes/Projects' });
+    eq('a folder with a plain name is created', plainFolder.status, 201);
+    const folderDelete = await request(P, 'POST', '/api/files/delete', { path: 'notes/Projects' });
+    eq('that folder can be deleted (no .md suffix required)', folderDelete.status, 200);
+
+    await request(P, 'POST', '/api/files/file', { path: 'notes/keep.md', content: 'x' });
+    const stripExt = await request(P, 'POST', '/api/files/rename',
+      { path: 'notes/keep.md', name: 'noextension' });
+    eq('renaming a file to an extensionless name is refused', stripExt.status, 400);
+
+    const caseRename = await request(P, 'POST', '/api/files/rename',
+      { path: 'notes/keep.md', name: 'KEEP.md' });
+    eq('a case-only rename succeeds', caseRename.status, 200);
+
+    await request(P, 'POST', '/api/files/file', { path: 'notes/taken.md', content: 'y' });
+    const ontoTaken = await request(P, 'POST', '/api/files/rename',
+      { path: 'notes/KEEP.md', name: 'taken.md' });
+    eq('renaming onto an existing file is still a conflict', ontoTaken.status, 409);
+
+    const typeConfusion = await request(P, 'POST', '/api/files/file',
+      { path: 'notes/obj.md', content: { a: 1 } });
+    eq('non-string content is rejected', typeConfusion.status, 400);
+    eq('non-string content reports BAD_CONTENT', typeConfusion.body.code, 'BAD_CONTENT');
+
+    const listAFile = await request(P, 'GET', '/api/files/notes/KEEP.md');
+    eq('listing a file path is a 404, not a 500', listAFile.status, 404);
+
+    const throughAFile = await request(P, 'POST', '/api/files/file',
+      { path: 'notes/KEEP.md/nested.md', content: 'z' });
+    eq('writing through a file segment is a 409, not a 500', throughAFile.status, 409);
+
+    const dotName = await request(P, 'POST', '/api/files/file',
+      { path: 'notes/.md', content: 'ghost' });
+    eq('a leading-dot name is refused (no invisible files)', dotName.status, 400);
+
+    await request(P, 'PUT', '/api/settings', { settings: { theme: 'dark', fontSize: 17 } });
+    const partialSettings = await request(P, 'PUT', '/api/settings',
+      { settings: { theme: 'light' } });
+    eq('settings PUT merges instead of replacing', partialSettings.body.settings.fontSize, 17);
+    eq('settings PUT applies the changed key', partialSettings.body.settings.theme, 'light');
+
+    const badSetting = await request(P, 'PUT', '/api/settings',
+      { settings: { theme: { evil: true } } });
+    eq('non-scalar settings values are dropped', badSetting.body.settings.theme, 'light');
+
+    const longPassword = await request(P, 'POST', '/api/auth/password',
+      { currentPassword: 'storage password', newPassword: 'x'.repeat(201) });
+    eq('change-password rejects an over-long password', longPassword.status, 400);
+
+    /* -------------------------------------- oversized bodies (M20)
+       Needs a signed-in session: the file routes authenticate before they
+       read the body, so an anonymous probe would stop at 401. */
+    section('Oversized request bodies');
+
+    const hugeBody = JSON.stringify({
+      path: 'notes/huge.md',
+      content: 'a'.repeat(11 * 1024 * 1024)
+    });
+    const oversized = await rawRequest(P, 'POST', '/api/files/file', hugeBody,
+      { 'x-dotmd': '1', 'content-type': 'application/json', Cookie: COOKIE });
+    eq('a body above 10 MB gets a 413 response, not a socket reset',
+      oversized.status, 413);
+    eq('the oversize error carries the right code',
+      oversized.body && oversized.body.code, 'TOO_LARGE');
 
     /* ------------------------------------- the SMTP conversation itself
        The console fallback is the only path exercised above, so nothing has

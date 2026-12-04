@@ -76,7 +76,9 @@ function startServer(options = {}) {
   const api = new Api({
     db,
     usersDir,
-    isSecure: /https/i.test(process.env.DOTMD_SECURE || '')
+    /* Accepts 1/true/yes/on: the documented value is DOTMD_SECURE=1, which a
+       bare /https/ test never matched, leaving cookies without Secure. */
+    isSecure: /^(1|true|yes|on)$/i.test(String(process.env.DOTMD_SECURE || '').trim())
   });
 
   /* Housekeeping: drop expired sessions hourly. */
@@ -172,6 +174,7 @@ function startServer(options = {}) {
         api,
         close: () => new Promise((done) => {
           clearInterval(pruner);
+          api.close();
           if (server.closeAllConnections) server.closeAllConnections();
           server.close(() => done());
         })
