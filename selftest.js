@@ -472,6 +472,54 @@ eq('task markers inside a fenced code block are skipped',
 eq('uppercase X is normalised to lowercase x',
   MD.setTaskChecked('- [X] done', 0, false), '- [ ] done');
 
+/* A task inside a blockquote still renders a checkbox, so its source line
+   must be found too -- otherwise every later index ticks the wrong task. */
+const quotedTaskSrc = '> - [ ] quoted task\n\n- [ ] plain task\n';
+eq('a task inside a blockquote is mapped to its own line',
+  MD.findTaskLine(quotedTaskSrc, 0).line, 0);
+eq('ticking a quoted task rewrites the quoted line',
+  MD.setTaskChecked(quotedTaskSrc, 0, true),
+  '> - [x] quoted task\n\n- [ ] plain task\n');
+eq('the task after a quoted one keeps its index',
+  MD.findTaskLine(quotedTaskSrc, 1).line, 2);
+
+/* ============================================ render-pipeline regressions */
+
+section('Render pipeline must not rewrite code, tags or link tails');
+
+/* `==` used to be rewritten inside code, injecting a <mark> into the sample. */
+ok('== inside a code fence is left alone',
+  MD.render('```js\nconst ok = a == b == c;\n```').includes('a == b == c'), 'code sample was rewritten');
+ok('== inside inline code is left alone',
+  MD.render('Run `a == b == c` first.').includes('a == b == c'), 'inline code was rewritten');
+ok('== in ordinary prose still highlights',
+  MD.render('this is ==important== text').includes('<mark>important</mark>'));
+
+/* Typography used to rewrite quotes inside raw HTML and link titles. */
+ok('a raw HTML attribute survives typography',
+  MD.typography('<a href="https://example.com/x">go</a>')
+    .includes('href="https://example.com/x"'));
+ok("a single-quoted HTML attribute survives typography",
+  MD.typography("<img src='https://example.com/p.png' alt='p'>")
+    .includes("src='https://example.com/p.png'"));
+ok('a Markdown link title survives typography',
+  MD.typography('[docs](https://example.com "the docs")')
+    .includes('"the docs"'));
+ok('typography still applies to the prose around a tag',
+  MD.typography('<b>wait...</b>').includes('wait\u2026'));
+eq('a link with a title renders as a link',
+  MD.render('[docs](https://example.com "the docs")', { typography: false }).trim(),
+  '<p><a href="https://example.com" title="the docs">docs</a></p>');
+
+/* Plain text and statistics */
+ok('underscores inside identifiers survive toPlainText',
+  MD.toPlainText('Set max_buffer_size and snake_case_name here.')
+    .includes('max_buffer_size'));
+ok('emphasis still unwraps',
+  MD.toPlainText('a *word* and _another_').indexOf('word') !== -1);
+eq('character count is counted in code points',
+  MD.stats('one \uD83D\uDE42 two').chars, 9);
+
 /* ================================================================ end */
 
 console.log('\n' + '-'.repeat(52));

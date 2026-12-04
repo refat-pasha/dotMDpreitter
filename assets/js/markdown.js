@@ -50,12 +50,83 @@
       .slice(0, 64) || 'section';
   }
 
+  /* ------------------------------------------------------- typography
+
+     Typographic substitutions run on the *source*, before parsing, so they
+     must never touch anything whose exact characters matter: inline code,
+     raw HTML tags (attributes are quoted with " or '), bare URLs and the
+     destination/title tail of a Markdown link. Rewriting a quote inside one
+     of those produces broken links and images. */
+
+  var TYPO_PROTECT = /(`[^`\n]*`|<\/?[A-Za-z][^>\n]*>|\]\([^)\n]*\)|https?:\/\/[^\s)>\]]+)/g;
+
+  /** Apply the prose substitutions to a plain-text fragment. */
+  function typographyText(text) {
+    if (!text) return '';
+    var s = text;
+
+    /* em dash / en dash */
+    s = s.replace(/(\s)--(\s)/g, '$1\u2014$2');
+    s = s.replace(/(\w)\s--\s(\w)/g, '$1 \u2014 $2');
+    s = s.replace(/(^|\s)---(\s|$)/g, '$1\u2014$2');
+
+    /* ellipsis */
+    s = s.replace(/\.\.\.(\s|$)/g, '\u2026$1');
+
+    /* smart quotes */
+    s = s.replace(/(^|[\s(\[{>"'\u2014\u2013])"/g, '$1\u201C');
+    s = s.replace(/"/g, '\u201D');
+    s = s.replace(/(^|[\s(\[{'\u2014\u2013])'/g, '$1\u2018');
+    s = s.replace(/'/g, '\u2019');
+
+    /* multiplication sign & arrow */
+    s = s.replace(/(\d)\s?[xX]\s?(\d)/g, '$1 \u00D7 $2');
+    s = s.replace(/->/g, '\u2192');
+
+    return s;
+  }
+
+  /**
+   * Typography for one line, leaving protected spans byte-for-byte intact.
+   * @param {string} line
+   */
+  function typographyLine(line) {
+    var out = '';
+    var last = 0;
+    line.replace(TYPO_PROTECT, function (match, _group, offset) {
+      out += typographyText(line.slice(last, offset)) + match;
+      last = offset + match.length;
+      return match;
+    });
+    return out + typographyText(line.slice(last));
+  }
+
+  /**
+   * Rewrite text that is neither inside <pre>/<code> nor part of a tag.
+   * postProcess runs on rendered HTML, so a `==` inside a code sample or an
+   * attribute value must survive untouched.
+   * @param {string} html
+   * @param {RegExp} pattern
+   * @param {string} replacement
+   */
+  function replaceOutsideCode(html, pattern, replacement) {
+    var parts = String(html).split(/(<(?:pre|code)\b[\s\S]*?<\/(?:pre|code)>)/g);
+    return parts.map(function (part, i) {
+      if (i % 2 === 1) return part;                 // a <pre>/<code> region
+      return part.split(/(<[^>]*>)/g).map(function (seg, j) {
+        return j % 2 === 1 ? seg : seg.replace(pattern, replacement);
+      }).join('');
+    }).join('');
+  }
+
 
   /* ---------------------------------------------------------------- API */
 
-  /* A GFM task marker: an unordered or ordered list item whose first content
-     is "[ ]" or "[x]". The capture groups are (prefix)(marker)(rest). */
-  var TASK_RE = /^(\s*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\])/;
+  /* A GFM task marker: a list item whose first content is "[ ]" or "[x]".
+     Blockquote prefixes are allowed because marked renders a checkbox for a
+     task inside a quote too; ignoring them shifted every later index onto
+     the wrong source line. The capture groups are (prefix)(marker)(rest). */
+  var TASK_RE = /^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[)([ xX])(\])/;
 
   /**
    * Find the source line behind the Nth rendered task checkbox.
@@ -298,8 +369,11 @@
       text = text.replace(/^\s{0,3}[-*+]\s+/gm, '\u2022 ');
       text = text.replace(/^\s{0,3}(\d+)[.)]\s+/gm, '$1. ');
       text = text.replace(/^(\u2022|\d+\.)\s*\[([ xX])\]\s+/gm, '$1 ');
-      text = text.replace(/(\*\*|__)(.*?)\1/g, '$2');
-      text = text.replace(/(\*|_)(.*?)\1/g, '$2');
+      /* Emphasis markers only when they are not part of an identifier:
+         stripping every "_" turned max_buffer_size into maxbuffersize. */
+      text = text.replace(/(\*\*|__)(?=\S)([\s\S]*?\S)\1/g, '$2');
+      text = text.replace(/(^|[^\w*])\*(?=\S)([^*\n]*?\S)\*(?=[^\w*]|$)/g, '$1$2');
+      text = text.replace(/(^|[^\w_])_(?=\S)([^_\n]*?\S)_(?=[^\w_]|$)/g, '$1$2');
       text = text.replace(/~~(.*?)~~/g, '$1');
       text = text.replace(/==(.*?)==/g, '$1');
       text = text.replace(/^\s*\|(.+)\|\s*$/gm, function (row) {
@@ -317,8 +391,9 @@
       var words = plain ? (plain.match(/[^\s]+/g) || []).length : 0;
       return {
         words: words,
-        chars: raw.length,
-        charsNoSpace: raw.replace(/\s/g, '').length,
+        /* Code points, not UTF-16 units: an emoji is one character. */
+        chars: Array.from(raw).length,
+        charsNoSpace: Array.from(raw.replace(/\s/g, '')).length,
         lines: raw ? raw.split('\n').length : 0,
         minutes: words ? Math.max(1, Math.round(words / 220)) : 0
       };
@@ -329,34 +404,16 @@
      * exported output matches the preview exactly.
      */
     typography: function (src) {
-      var parts = String(src).split(/(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`)/g);
+      var parts = String(src).split(/(```[\s\S]*?```|~~~[\s\S]*?~~~)/g);
 
       return parts.map(function (chunk) {
-        if (/^(```|~~~|`)/.test(chunk)) return chunk;
+        if (/^(```|~~~)/.test(chunk)) return chunk;
 
-        /* Work line-by-line so tables and rules are never rewritten. */
+        /* Work line-by-line so tables and rules are never rewritten, and
+           protect inline code / tags / URLs / link tails inside each line. */
         return chunk.split('\n').map(function (line) {
           if (MD.isTableDelimiter(line) || MD.isThematicBreak(line)) return line;
-
-          /* em dash / en dash */
-          line = line.replace(/(\s)--(\s)/g, '$1\u2014$2');
-          line = line.replace(/(\w)\s--\s(\w)/g, '$1 \u2014 $2');
-          line = line.replace(/(^|\s)---(\s|$)/g, '$1\u2014$2');
-
-          /* ellipsis */
-          line = line.replace(/\.\.\.(\s|$)/g, '\u2026$1');
-
-          /* smart quotes */
-          line = line.replace(/(^|[\s(\[{>"'\u2014\u2013])"/g, '$1\u201C');
-          line = line.replace(/"/g, '\u201D');
-          line = line.replace(/(^|[\s(\[{'\u2014\u2013])'/g, '$1\u2018');
-          line = line.replace(/'/g, '\u2019');
-
-          /* multiplication sign & arrow */
-          line = line.replace(/(\d)\s?[xX]\s?(\d)/g, '$1 \u00D7 $2');
-          line = line.replace(/->/g, '\u2192');
-
-          return line;
+          return typographyLine(line);
         }).join('\n');
       }).join('');
     },
@@ -385,11 +442,10 @@
      * introduce markup the document author did not write.
      */
     postProcess: function (html) {
-      /* ==highlight== */
-      html = html.replace(/==([^=\n]+)==/g, '<mark>$1</mark>');
-
-      /* ~~strike~~ that marked missed (e.g. inside tables) */
-      html = html.replace(/(^|[\s(])~~([^~\n]+)~~/g, '$1<del>$2</del>');
+      /* ==highlight== and ~~strike~~: never inside <pre>/<code> or a tag, so
+         a code sample such as `a == b == c` is not rewritten into markup. */
+      html = replaceOutsideCode(html, /==([^=\n]+)==/g, '<mark>$1</mark>');
+      html = replaceOutsideCode(html, /(^|[\s(])~~([^~\n]+)~~/g, '$1<del>$2</del>');
 
       /* GFM task lists. marked already emits the checkbox, so make sure the
          <li> carries our class here too -- the export pipeline renders
